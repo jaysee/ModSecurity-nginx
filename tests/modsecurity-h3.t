@@ -1,7 +1,8 @@
 #!/usr/bin/perl
 
 # Tests for ModSecurity module (HTTP/3).
-# Tests that Host header from :authority pseudo-header is passed to ModSecurity.
+# The Host header seen by ModSecurity comes from the :authority pseudo-header:
+# present, with the raw value, and only once when the client also sends Host.
 
 ###############################################################################
 
@@ -21,8 +22,11 @@ use Test::Nginx::HTTP3;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http http_v3/)
+my $t = Test::Nginx->new()->has(qw/http http_v3 cryptx/)
 	->has_daemon('openssl');
+
+# no "return" in the locations: it ends the request in the rewrite phase,
+# before the ModSecurity access handler runs; static files are served instead
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -47,31 +51,29 @@ http {
             modsecurity on;
             modsecurity_rules '
                 SecRuleEngine On
-                SecRule ARGS "@streq whee" "id:10,phase:2"
+                SecRule ARGS "@streq whee" "id:10,phase:2,deny,status:403"
             ';
-            return 200 "OK";
         }
 
-        location /check-host {
+        # exactly one Host header, whatever the client sent
+        location /count {
             modsecurity on;
             modsecurity_rules '
                 SecRuleEngine On
-                SecRule &REQUEST_HEADERS:Host "@gt 0" "id:999,phase:1,log,pass,msg:Host header FOUND with value %{REQUEST_HEADERS.Host}"
-                SecRule &REQUEST_HEADERS:Host "@eq 0" "id:920280,phase:1,deny,status:449,msg:Missing Host Header"
+                SecRule &REQUEST_HEADERS:Host "@eq 0" "id:20,phase:1,deny,status:403"
+                SecRule &REQUEST_HEADERS:Host "@gt 1" "id:21,phase:1,deny,status:409"
             ';
-            return 200 "Host header present";
         }
 
-        location /inspect-host {
+        # the raw :authority (case, trailing dot), not headers_in.server
+        location /value {
             modsecurity on;
             modsecurity_rules '
                 SecRuleEngine On
-                SecRule REQUEST_HEADERS:Host "@streq localhost" "id:100,phase:1,pass,setvar:tx.host_matched=1"
-                SecRule TX:host_matched "!@eq 1" "id:101,phase:1,deny,status:400,msg:Host header mismatch"
+                SecRule &REQUEST_HEADERS:Host "!@eq 1" "id:30,phase:1,deny,status:403"
+                SecRule REQUEST_HEADERS:Host "!@streq LocalHost." "id:31,phase:1,deny,status:412"
             ';
-            return 200 "Host matched";
         }
-
     }
 }
 EOF
@@ -94,50 +96,40 @@ foreach my $name ('localhost') {
 		or die "Can't create certificate for $name: $!\n";
 }
 
+$t->write_file('index.html', 'SEE-THIS');
+$t->write_file('count', 'SEE-THIS');
+$t->write_file('value', 'SEE-THIS');
+
 $t->run();
-$t->plan(3);
+$t->plan(6);
 
 ###############################################################################
 
-my ($s, $sid, $frames, $frame);
+is(get('/', 'localhost'), 200, 'request');
+is(get('/?what=whee', 'localhost'), 403, 'rules apply');
+is(get('/count', 'localhost'), 200, 'Host from :authority');
+is(get('/count', 'localhost', 'localhost'), 200, ':authority and Host: one Host');
+is(get('/value', 'LocalHost.'), 200, 'Host value is the raw :authority');
+is(get('/value', 'localhost'), 412, 'Host value checked');
 
-$s = Test::Nginx::HTTP3->new();
-$sid = $s->new_stream({
-    headers => [
-        { name => ':method', value => 'GET', mode => 0 },
-        { name => ':scheme', value => 'http', mode => 0 },
-        { name => ':path', value => '/', mode => 0 },
-        { name => ':authority', value => 'localhost', mode => 4 },
-    ]
-});
-$frames = $s->read(all => [{ sid => $sid, fin => 1 }]);
-($frame) = grep { $_->{type} eq "HEADERS" } @$frames;
-is($frame->{headers}->{':status'}, 200, 'basic HTTP/3 request');
+###############################################################################
 
-$s = Test::Nginx::HTTP3->new();
-$sid = $s->new_stream({
-    headers => [
-        { name => ':method', value => 'GET', mode => 0 },
-        { name => ':scheme', value => 'http', mode => 0 },
-        { name => ':path', value => '/check-host', mode => 4 },
-        { name => ':authority', value => 'localhost', mode => 4 },
-    ]
-});
-$frames = $s->read(all => [{ sid => $sid, fin => 1 }]);
-($frame) = grep { $_->{type} eq "HEADERS" } @$frames;
-is($frame->{headers}->{':status'}, 200, 'Host header from :authority visible to ModSecurity');
+sub get {
+	my ($path, $authority, $host) = @_;
 
-$s = Test::Nginx::HTTP3->new();
-$sid = $s->new_stream({
-    headers => [
-        { name => ':method', value => 'GET', mode => 0 },
-        { name => ':scheme', value => 'http', mode => 0 },
-        { name => ':path', value => '/inspect-host', mode => 4 },
-        { name => ':authority', value => 'localhost', mode => 4 },
-    ]
-});
-$frames = $s->read(all => [{ sid => $sid, fin => 1 }]);
-($frame) = grep { $_->{type} eq "HEADERS" } @$frames;
-is($frame->{headers}->{':status'}, 200, 'Host header value matches :authority');
+	my $s = Test::Nginx::HTTP3->new();
+	my $sid = $s->new_stream({
+		headers => [
+			{ name => ':method', value => 'GET', mode => 0 },
+			{ name => ':scheme', value => 'http', mode => 0 },
+			{ name => ':path', value => $path, mode => 4 },
+			{ name => ':authority', value => $authority, mode => 4 },
+			$host ? { name => 'host', value => $host, mode => 4 } : (),
+		]
+	});
+	my $frames = $s->read(all => [{ sid => $sid, fin => 1 }]);
+	my ($frame) = grep { $_->{type} eq "HEADERS" } @$frames;
+	return $frame->{headers}->{':status'};
+}
 
 ###############################################################################

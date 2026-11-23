@@ -272,27 +272,43 @@ ngx_http_modsecurity_access_handler(ngx_http_request_t *r)
             return ngx_http_modsecurity_access_intervention(r, ret);
         }
 
+#if (NGX_HTTP_V3)
         /**
-         * HTTP/3 uses :authority pseudo-header instead of Host header and nginx
-         * parses it into r->headers_in.server (see ngx_http_v3_request.c#L982)
-         * but doesn't add it to the headers list, so ModSecurity never sees it.
+         * HTTP/3 carries the host in the :authority pseudo-header. nginx
+         * validates it into r->headers_in.server (ngx_http_v3_init_pseudo_headers)
+         * but, unlike HTTP/2 (ngx_http_v2_construct_host_header), it does not
+         * add a Host field to r->headers_in.headers, so ModSecurity would see
+         * the request without any Host header.
          *
-         * Per RFC 9114 §4.3.1, when an HTTP/3 request is normalized to HTTP/1.1,
-         * a `Host` header must be generated from the `:authority` pseudo-header
-         * if `Host` is absent. This code does not check for a pre-existing `Host`
-         * header because, if present, it will be overwritten by the subsequent
-         * call to `msc_add_n_request_header()`.
+         * RFC 9114 section 4.3.1: a Host field is created from :authority when
+         * the request has none. If the client sent a Host field as well, it is
+         * already in headers_in.headers (nginx checks it equals :authority), so
+         * nothing is added and REQUEST_HEADERS:Host keeps a single value.
+         *
+         * The raw :authority bytes (r->host_start .. r->host_end, set by
+         * ngx_http_v3_process_pseudo_header, allocated in the stream pool) are passed,
+         * not headers_in.server, which is lowercased, without the trailing dot
+         * and without the port: the value is then the same as the Host header
+         * of an HTTP/1.1 request or the one nginx builds for HTTP/2.
          */
-        if (strcmp(http_version, "3.0") == 0 && r->headers_in.server.len > 0) {
+        if (r->http_version == NGX_HTTP_VERSION_30
+            && r->headers_in.host == NULL
+            && r->host_start != NULL && r->host_end > r->host_start)
+        {
             dd("adding Host header from :authority: %.*s",
-               (int)r->headers_in.server.len, r->headers_in.server.data);
+               (int) (r->host_end - r->host_start), r->host_start);
 
             msc_add_n_request_header(ctx->modsec_transaction,
-                (const unsigned char *)"Host", 4,
-                (const unsigned char *)r->headers_in.server.data,
-                r->headers_in.server.len);
+                (const unsigned char *) "Host", sizeof("Host") - 1,
+                (const unsigned char *) r->host_start,
+                r->host_end - r->host_start);
         }
+#endif
 
+        /**
+         * Since incoming request headers are already in place, lets send it to ModSecurity
+         *
+         */
         ngx_list_part_t *part = &r->headers_in.headers.part;
         ngx_table_elt_t *data = part->elts;
         ngx_uint_t i = 0;
